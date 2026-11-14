@@ -1,0 +1,13 @@
+node_modules/
+.env
+.env.*
+!.env.example
+*.log
+coverage/
+.cache/
+.DS_Store
+Thumbs.db
+*.local.*
+*session*.json
+*credential*.json
+*secret*.json
