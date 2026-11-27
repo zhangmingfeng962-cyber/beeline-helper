@@ -34,12 +34,18 @@ function visible(element) {
 function routeInfo() {
   const raw = `${location.pathname}${location.hash}`;
   const at = raw.indexOf('?');
+  const path = at < 0 ? raw : raw.slice(0, at);
   const params = new URLSearchParams(at < 0 ? '' : raw.slice(at + 1));
-  const learn = raw.match(/\/courseInfo\/learn\/courseWare\/([^/?#]+)/i);
-  const homework = raw.match(/\/courseInfo\/([^/?#]+)\/homework(?:[?#]|$)/i);
+  const learn = path.match(/\/courseInfo\/learn\/courseWare\/([^/?#]+)/i);
+  const paper = path.match(/\/courseInfo\/([^/?#]+)\/(homework|exam)$/i);
+  const paperId = params.get('homeworkPaperId');
   if (learn) return { type: 'video', key: [learn[1], params.get('classId') || '', params.get('courseResourceId') || ''].join('|') };
-  if (homework && params.get('homeworkPaperId')) return { type: 'answer',
-    key: [homework[1], params.get('classId') || '', params.get('homeworkPaperId')].join('|') };
+  if (paper && paperId) {
+    const kind = paper[2].toLowerCase();
+    const key = [paper[1], params.get('classId') || '', paperId].join('|');
+    // Preserve existing homework cache keys and isolate exams from homework.
+    return { type: 'answer', kind, key: kind === 'exam' ? 'exam|' + key : key };
+  }
   return { type: 'other', key: null };
 }
 function redact(value) {
@@ -122,6 +128,7 @@ function apiRequest(body, credentials, signal) {
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${credentials.apiKey}` },
         data: JSON.stringify(body), timeout,
         onload(response) {
+          if (settled) return;
           if (signal?.aborted) { abort(); return; }
           const code = Number(response.status);
           if (code === 401 || code === 403) { finish(new Error('API 密钥无效或无权限，请检查设置。')); return; }

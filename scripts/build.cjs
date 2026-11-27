@@ -9,7 +9,7 @@ const header=`// ==UserScript==
 // @name         芯位蜜线助手：看课与AI答题
 // @namespace    beeline-course-helper
 // @version      ${version}
-// @description  静音续播未完成视频、跳过文件；当前作业AI答题、回读检查及自动提交。
+// @description  静音续播、跳过文件。作业与考试 AI 答题，考试填写后手动交卷。
 // @author       zhangmingfeng962-cyber
 // @license      MIT
 // @homepageURL  ${repo}

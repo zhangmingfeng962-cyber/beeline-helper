@@ -6,6 +6,7 @@ const { JSDOM } = require('jsdom');
 const FakeTimers = require('@sinonjs/fake-timers');
 const source = fs.readFileSync(path.join(__dirname, '../dist/beeline-helper.user.js'), 'utf8');
 const PAPER_URL = 'https://www.beeline-ai.com/student/#/courseInfo/course-a/homework?homeworkPaperId=paper-a&classId=class-a';
+const EXAM_URL = PAPER_URL.replace('/homework?', '/exam?') + '&type=1';
 const KEY = 'test-api-key-kept-in-gm-only';
 const CONFIG_KEY = 'beeline-assistant:v2:settings';
 function question(type, id = 1) {
@@ -17,7 +18,7 @@ function question(type, id = 1) {
 async function fixture(questions, options = {}) {
   questions = structuredClone(questions);
   const dom = new JSDOM('<!doctype html><html><body><main id="LayoutTeaching"><div class="homework-edit"></div></main></body></html>',
-    { url: PAPER_URL, runScripts: 'outside-only', pretendToBeVisual: true });
+    { url: options.exam ? EXAM_URL : PAPER_URL, runScripts: 'outside-only', pretendToBeVisual: true });
   const w = dom.window;
   const clock = FakeTimers.withGlobal(w).install({ now: 1700000000000, toFake: ['Date','setTimeout','clearTimeout','setInterval','clearInterval'] });
   const gm = new Map([[CONFIG_KEY, { apiKey: options.noKey ? '' : KEY, model: 'deepseek-flash', thinking: options.thinking || false }]]);
@@ -49,10 +50,12 @@ async function fixture(questions, options = {}) {
     return { abort() { aborted++; if (!options.lateResponse) w.clearTimeout(timer); details.onabort?.(); } };
   };
   const root = w.document.querySelector('.homework-edit');
-  root.innerHTML = `<div class="homework-info__item"><p class="title">题目数量</p><p>${questions.length}</p></div><div id="question-content"></div>
+  const infoTag = options.exam ? 'span' : 'p';
+  const expectedCount = options.paperCount ?? questions.length;
+  root.innerHTML = `<div class="homework-info__item"><${infoTag} class="title">题目数量</${infoTag}><${infoTag}>${expectedCount}</${infoTag}></div><div id="question-content"></div>
     <div class="toggle-box"><button>上一题</button><button>下一题</button></div>
-    <div class="select-box homework"><div class="list-box">${questions.map((_, i) => `<div class="list">${i + 1}</div>`).join('')}</div></div>
-    <button class="submit-button">提交作业</button>`;
+    <div class="select-box ${options.exam ? 'exam' : 'homework'}"><div class="list-box">${questions.map((_, i) => `<div class="list">${i + 1}</div>`).join('')}</div></div>
+    <button class="submit-button"${options.review ? ' disabled' : ''}>${options.exam ? '提交考试' : '提交作业'}</button>`;
   const content = root.querySelector('#question-content');
   const blankFields = () => [...content.querySelectorAll('input,textarea')].filter(element =>
     !element.closest('[hidden]') && (element.tagName === 'TEXTAREA' || ['text','number'].includes(element.type)));
@@ -156,6 +159,63 @@ async function fixture(questions, options = {}) {
     get ui() { return w.document.getElementById('beeline-course-helper-root').shadowRoot; },
     dump: () => Object.fromEntries(Object.keys(w.sessionStorage).map(key => [key, w.sessionStorage.getItem(key)])) };
 }
+
+test('考试：识别 span 题目总数和 exam 答题卡，按面板开始填写五类题，回读后留待手动交卷', async () => {
+  const types = ['single', 'multiple', 'judgement', 'completion', 'subjective'];
+  const questions = types.map((type, index) => question(type, index + 1));
+  questions[0].choices = ['A'];
+  const homeworkKey = 'beeline-assistant:v2:paper:course-a|class-a|paper-a';
+  const previous = JSON.stringify({ paperKey: 'course-a|class-a|paper-a', submission: 'done', records: {} });
+  const f = await fixture(questions, { exam: true, active: 2, storage: { [homeworkKey]: previous } });
+  try {
+    assert.equal(f.app.getState().route, 'answer');
+    assert.equal(f.ai.getState().total, 5);
+    assert.match(f.ui.getElementById('badge').textContent, /手动交卷/);
+    f.ui.getElementById('start').click();
+    await f.advance(7000);
+    const state = f.ai.getState();
+    assert.equal(state.mode, 'complete', state.status);
+    assert.equal(state.verified, 5);
+    assert.match(state.status, /已填写并回读通过.*手动交卷/);
+    assert.deepEqual(f.questions.map(item => item.choices), [['A'], ['A', 'C'], ['T'], [], []]);
+    assert.deepEqual(f.questions[3].blanks, ['第一空', '第二空']);
+    assert.equal(f.questions[4].answer, '第一段完整答案。\n第二段完整答案。');
+    assert.equal(f.requests.length, 4);
+    assert.equal(f.submits, 0);
+    assert.equal(f.confirmations, 0);
+    assert.equal(state.submission, 'none');
+    assert.equal(f.dump()[homeworkKey], previous);
+  } finally { f.close(); }
+});
+
+test('考试：回顾页面和不完整答题卡暂停，避免发送题目或点击交卷', async () => {
+  for (const [options, message] of [[{ review: true }, /可编辑的考试题目页/], [{ paperCount: 2 }, /题目总数与答题卡不一致/]]) {
+    const f = await fixture([question('single')], { exam: true, ...options });
+    try {
+      await f.ai.start();
+      assert.equal(f.ai.getState().mode, 'paused');
+      assert.match(f.ai.getState().status, message);
+      assert.equal(f.requests.length, 0);
+      assert.equal(f.submits, 0);
+    } finally { f.close(); }
+  }
+});
+
+test('考试：等待 AI 时交卷入口禁用，取消请求并忽略迟到回答', async () => {
+  const f = await fixture([question('single')], { exam: true, responseDelay: 2500, lateResponse: true });
+  try {
+    f.ai.start();
+    await f.advance(400);
+    assert.equal(f.requests.length, 1);
+    f.w.document.querySelector('.submit-button').disabled = true;
+    await f.advance(3000);
+    assert.equal(f.ai.getState().mode, 'paused');
+    assert.match(f.ai.getState().status, /考试页面已不可作答/);
+    assert.equal(f.aborted, 1);
+    assert.deepEqual(f.questions[0].choices, []);
+    assert.equal(f.submits, 0);
+  } finally { f.close(); }
+});
 
 test('五类题：逐题填写、回读并只提交一次，判断题原样使用 T/F', async () => {
   const f = await fixture(['single','multiple','judgement','completion','subjective'].map((type,i) => question(type,i+1)));

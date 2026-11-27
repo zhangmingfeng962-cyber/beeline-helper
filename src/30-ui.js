@@ -99,15 +99,19 @@ function renderPanel(settingsChanged = false) {
   if (tab === 'settings') return;
   const activePage = route.type === tab;
   const state = tab === 'video' ? videoController.getState() : answerController.getState();
-  setPanelText(panel.badge, tab === 'video' ? '● 静音保护开启 · 仅当前课程' : '● 仅当前作业 · 检查通过后自动提交');
-  setPanelText(panel.title, tab === 'video' ? state.currentTitle || '等待选择视频' : state.total ? `当前作业 · 共 ${state.total} 题` : '等待打开作业');
+  const exam = route.kind === 'exam';
+  const paperLabel = exam ? '考试' : '作业';
+  setPanelText(panel.badge, tab === 'video' ? '● 静音保护开启 · 仅当前课程'
+    : exam ? '● 仅当前考试 · 填写后手动交卷' : '● 仅当前作业 · 检查通过后自动提交');
+  setPanelText(panel.title, tab === 'video' ? state.currentTitle || '等待选择视频'
+    : state.total ? `当前${paperLabel} · 共 ${state.total} 题` : `等待打开${paperLabel}题目页`);
   setPanelText(panel.counts, tab === 'video' ? `未完成视频 ${state.remaining} / ${state.total} · 文件 ${state.files} 项跳过`
     : `当前 ${state.current} / ${state.total} · 回读通过 ${state.verified} / ${state.total}`);
   const media = document.querySelector('#videoDomId video, .video-player video');
   const time = seconds => Number.isFinite(seconds) ? `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2,'0')}` : '--:--';
   setPanelText(panel.time, tab === 'video' ? media ? `${time(media.currentTime)} / ${time(media.duration)}` : ''
     : `本份用量：输入 ${state.promptTokens} · 输出 ${state.completionTokens} tokens`);
-  setPanelText(panel.status, activePage ? state.status : tab === 'video' ? '请打开课程学习页，再开始看课。' : '请打开一份作业的题目页，再开始答题。');
+  setPanelText(panel.status, activePage ? state.status : tab === 'video' ? '请打开课程学习页，再开始看课。' : '请打开作业或考试题目页，再开始答题。');
   panel.status.dataset.error = String(activePage && Boolean(state.error));
   setPanelText(panel.start, state.mode === 'paused' ? '继续' : tab === 'answer' ? '开始答题' : '开始');
   panel.start.disabled = !activePage || state.mode === 'running';

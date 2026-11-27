@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         芯位蜜线助手：看课与AI答题
 // @namespace    beeline-course-helper
-// @version      2.0.4
-// @description  静音续播未完成视频、跳过文件；当前作业AI答题、回读检查及自动提交。
+// @version      2.0.5
+// @description  静音续播、跳过文件。作业与考试 AI 答题，考试填写后手动交卷。
 // @author       zhangmingfeng962-cyber
 // @license      MIT
 // @homepageURL  https://github.com/zhangmingfeng962-cyber/beeline-helper
@@ -27,7 +27,7 @@
 
 (() => {
   'use strict';
-const APP_VERSION = '2.0.4';
+const APP_VERSION = '2.0.5';
 const CONFIG_KEY = 'beeline-assistant:v2:settings';
 const API_URL = 'https://api.deepseek.com/chat/completions';
 const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
@@ -63,12 +63,18 @@ function visible(element) {
 function routeInfo() {
   const raw = `${location.pathname}${location.hash}`;
   const at = raw.indexOf('?');
+  const path = at < 0 ? raw : raw.slice(0, at);
   const params = new URLSearchParams(at < 0 ? '' : raw.slice(at + 1));
-  const learn = raw.match(/\/courseInfo\/learn\/courseWare\/([^/?#]+)/i);
-  const homework = raw.match(/\/courseInfo\/([^/?#]+)\/homework(?:[?#]|$)/i);
+  const learn = path.match(/\/courseInfo\/learn\/courseWare\/([^/?#]+)/i);
+  const paper = path.match(/\/courseInfo\/([^/?#]+)\/(homework|exam)$/i);
+  const paperId = params.get('homeworkPaperId');
   if (learn) return { type: 'video', key: [learn[1], params.get('classId') || '', params.get('courseResourceId') || ''].join('|') };
-  if (homework && params.get('homeworkPaperId')) return { type: 'answer',
-    key: [homework[1], params.get('classId') || '', params.get('homeworkPaperId')].join('|') };
+  if (paper && paperId) {
+    const kind = paper[2].toLowerCase();
+    const key = [paper[1], params.get('classId') || '', paperId].join('|');
+    // Preserve existing homework cache keys and isolate exams from homework.
+    return { type: 'answer', kind, key: kind === 'exam' ? 'exam|' + key : key };
+  }
   return { type: 'other', key: null };
 }
 function redact(value) {
@@ -151,6 +157,7 @@ function apiRequest(body, credentials, signal) {
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${credentials.apiKey}` },
         data: JSON.stringify(body), timeout,
         onload(response) {
+          if (settled) return;
           if (signal?.aborted) { abort(); return; }
           const code = Number(response.status);
           if (code === 401 || code === 403) { finish(new Error('API 密钥无效或无权限，请检查设置。')); return; }
@@ -757,7 +764,7 @@ function createVideoController(shared, pageWindow) {
 }
 
 function createAnswerController(shared) {
-  let mode = 'stopped', phase = 'idle', status = '请打开一份文字作业，再点击“开始答题”。';
+  let mode = 'stopped', phase = 'idle', status = '请打开作业或考试题目页，再点击“开始答题”。';
   let error = '', paperKey = null, total = 0, current = 0, verified = 0, preview = '', explanation = '';
   let context = null;
   let ledger = null;
@@ -781,13 +788,18 @@ function createAnswerController(shared) {
     }
   }
   function root() { return [...document.querySelectorAll('#LayoutTeaching .homework-edit')].find(visible) || null; }
-  function readPaper() {
+  function examIsEditable(container) {
+    const button = container?.querySelector('button.submit-button');
+    return visible(button) && !button.disabled && cleanText(button.textContent) === '提交考试';
+  }
+  function readPaper(route = routeInfo()) {
+    if (route.type !== 'answer') return null;
     const container = root();
-    if (!container) return null;
-    const cards = [...container.querySelectorAll('.select-box.homework .list-box .list')].filter(visible);
+    if (!container || (route.kind === 'exam' && !examIsEditable(container))) return null;
+    const cards = [...container.querySelectorAll('.select-box.' + route.kind + ' .list-box .list')].filter(visible);
     const numbers = cards.map(card => Number(cleanText(card.textContent)));
     const info = [...container.querySelectorAll('.homework-info__item')].find(item => cleanText(item.querySelector('.title')?.textContent) === '题目数量');
-    const count = Number(cleanText(info?.querySelector('p:not(.title)')?.textContent));
+    const count = Number(cleanText(info?.querySelector(':scope > p:not(.title), :scope > span:not(.title)')?.textContent));
     if (!Number.isInteger(count) || count < 1 || numbers.length !== count ||
       new Set(numbers).size !== count || numbers.some((number, index) => number !== index + 1)) {
       throw new Error('题目总数与答题卡不一致，请等页面加载完成后继续。');
@@ -911,9 +923,11 @@ function createAnswerController(shared) {
   function setStatus(message) { status = message; shared.render(); }
   function ensure(ctx) {
     assertLive(ctx.abort.signal);
-    if (context !== ctx || mode !== 'running' || routeInfo().type !== 'answer' || routeInfo().key !== ctx.key) throw new Cancelled();
+    const route = routeInfo();
+    if (context !== ctx || mode !== 'running' || route.type !== 'answer' || route.key !== ctx.key) throw new Cancelled();
+    if (ctx.kind === 'exam' && !examIsEditable(root())) throw new Error('考试页面已不可作答，AI 答题已暂停。');
   }
-  function pause(message = '已暂停，点击“继续”重新检查本份作业。') {
+  function pause(message = '已暂停，点击“继续”重新检查当前试卷。') {
     if (mode !== 'running') return;
     const ctx = context;
     mode = 'paused'; phase = 'paused';
@@ -922,7 +936,7 @@ function createAnswerController(shared) {
     context = null;
     error = message; setStatus(message); shared.log('answer', message);
   }
-  function stop(message = '已停止本份作业的自动答题。') {
+  function stop(message = '已停止当前试卷的自动答题。') {
     if (mode === 'running') pause(message);
     mode = 'stopped'; phase = 'idle'; error = '';
     setStatus(message);
@@ -936,7 +950,7 @@ function createAnswerController(shared) {
     ctx.navigating = true;
     try {
       const paper = readPaper();
-      if (!paper) throw new Error('作业页面已关闭或登录已失效。');
+      if (!paper) throw new Error('当前题目页已不可作答。');
       const now = readQuestion();
       if (now?.number !== number) {
         const card = paper.cards.find(element => cleanText(element.textContent) === String(number));
@@ -956,7 +970,7 @@ function createAnswerController(shared) {
   async function solve(question, ctx) {
     const cached = ledger.records[question.number];
     if (cached?.signature === question.signature && cached.model === ctx.credentials.model && cached.thinking === ctx.credentials.thinking) {
-      try { return { answer: normalizeAnswer(question, cached.expected), explanation: cached.explanation || '使用当前作业的已验证缓存。' }; }
+      try { return { answer: normalizeAnswer(question, cached.expected), explanation: cached.explanation || '使用当前试卷的已验证缓存。' }; }
       catch { /* Re-query malformed old cache. */ }
     }
     const prompt = {
@@ -1117,6 +1131,7 @@ function createAnswerController(shared) {
   }
   async function submit(ctx) {
     ensure(ctx);
+    if (ctx.kind !== 'homework') throw new Error('请在网站手动交卷。');
     phase = 'submitting'; setStatus('全部题目已回读通过，正在提交本份作业…');
     const paper = readPaper();
     const button = [...(paper?.container.querySelectorAll('button.submit-button') || [])]
@@ -1181,11 +1196,17 @@ function createAnswerController(shared) {
         const question = await navigate(number, ctx);
         const record = ledger.records[number];
         if (!record || record.signature !== question.signature || !completeAnswer(question) || !sameValues(question.values, record.expected)) {
-          throw new Error(`第 ${number} 题的答案未能保留或发生变化，已暂停提交。`);
+          throw new Error(`第 ${number} 题的答案未能保留或发生变化，请手动核对。`);
         }
         verified++;
       }
-      await submit(ctx);
+      if (ctx.kind === 'exam') {
+        ensure(ctx);
+        mode = 'complete'; phase = 'complete';
+        const message = '考试答案已填写并回读通过，请核对后在网站手动交卷。';
+        setStatus(message);
+        shared.log('answer', message);
+      } else await submit(ctx);
     } catch (cause) {
       if (cause.name !== 'Cancelled' && context === ctx && mode === 'running') pause(redact(cause));
     } finally {
@@ -1200,15 +1221,15 @@ function createAnswerController(shared) {
     try {
       if (!configLoaded) throw new Error('AI 设置尚在加载，请稍后开始。');
       if (!config.apiKey) throw new Error('请先在“设置”中填写并保存 DeepSeek API Key。');
-      const paper = readPaper();
-      if (!paper) throw new Error('未找到可编辑的作业页面，请确认已登录。');
+      const paper = readPaper(route);
+      if (!paper) throw new Error(route.kind === 'exam' ? '请进入可编辑的考试题目页，再点击“开始答题”。' : '未找到可编辑的作业页面，请确认已登录。');
       paperKey = route.key; ledger = loadLedger(paperKey); total = paper.count;
       if (ledger.submission === 'done') { mode = 'complete'; phase = 'complete'; setStatus('本份作业已记录提交成功。'); return; }
       if (['pending', 'unknown'].includes(ledger.submission)) throw new Error('本份作业曾发起提交，结果需在网站核对。脚本不会再次提交。');
-      const ctx = { key: paperKey, abort: new AbortController(), credentials: { ...config }, navigating: false,
+      const ctx = { key: paperKey, kind: route.kind, abort: new AbortController(), credentials: { ...config }, navigating: false,
         writing: false, guardSignature: null, guardValues: null };
       context = ctx; mode = 'running'; phase = 'reading'; error = ''; verified = 0; preview = ''; explanation = '';
-      shared.log('answer', `开始检查当前作业，共 ${total} 题。`);
+      shared.log('answer', `开始检查当前${route.kind === 'exam' ? '考试' : '作业'}，共 ${total} 题。`);
       await run(ctx);
     } catch (cause) {
       mode = 'paused'; phase = 'paused'; error = redact(cause); setStatus(error);
@@ -1217,7 +1238,8 @@ function createAnswerController(shared) {
   function poll() {
     const route = routeInfo();
     if (context && mode === 'running' && phase !== 'submitting') {
-      if (route.type !== 'answer' || route.key !== context.key) { stop('已离开本份作业，自动答题停止。'); }
+      if (route.type !== 'answer' || route.key !== context.key) { stop('已离开当前试卷，自动答题停止。'); }
+      else if (route.kind === 'exam' && !examIsEditable(root())) pause('考试页面已不可作答，AI 答题已暂停。');
       else if (!context.navigating && !context.writing && context.guardSignature) {
         try {
           const question = readQuestion();
@@ -1233,10 +1255,11 @@ function createAnswerController(shared) {
     }
     if (route.type === 'answer' && mode !== 'running' && paperKey !== route.key) {
       paperKey = route.key; ledger = loadLedger(paperKey); current = 0; verified = 0; preview = ''; explanation = '';
-      mode = 'stopped'; phase = 'idle'; error = ''; status = '点击“开始答题”，检查并处理当前这份作业。';
+      mode = 'stopped'; phase = 'idle'; error = '';
+      status = route.kind === 'exam' ? '点击“开始答题”，填写并回读当前试卷。' : '点击“开始答题”，检查并处理当前这份作业。';
     }
     if (route.type === 'answer' && mode !== 'running') {
-      try { total = readPaper()?.count || 0; } catch { /* Display the error when starting. */ }
+      try { total = readPaper(route)?.count || 0; } catch { total = 0; }
     }
   }
   function getState() {
@@ -1349,15 +1372,19 @@ function renderPanel(settingsChanged = false) {
   if (tab === 'settings') return;
   const activePage = route.type === tab;
   const state = tab === 'video' ? videoController.getState() : answerController.getState();
-  setPanelText(panel.badge, tab === 'video' ? '● 静音保护开启 · 仅当前课程' : '● 仅当前作业 · 检查通过后自动提交');
-  setPanelText(panel.title, tab === 'video' ? state.currentTitle || '等待选择视频' : state.total ? `当前作业 · 共 ${state.total} 题` : '等待打开作业');
+  const exam = route.kind === 'exam';
+  const paperLabel = exam ? '考试' : '作业';
+  setPanelText(panel.badge, tab === 'video' ? '● 静音保护开启 · 仅当前课程'
+    : exam ? '● 仅当前考试 · 填写后手动交卷' : '● 仅当前作业 · 检查通过后自动提交');
+  setPanelText(panel.title, tab === 'video' ? state.currentTitle || '等待选择视频'
+    : state.total ? `当前${paperLabel} · 共 ${state.total} 题` : `等待打开${paperLabel}题目页`);
   setPanelText(panel.counts, tab === 'video' ? `未完成视频 ${state.remaining} / ${state.total} · 文件 ${state.files} 项跳过`
     : `当前 ${state.current} / ${state.total} · 回读通过 ${state.verified} / ${state.total}`);
   const media = document.querySelector('#videoDomId video, .video-player video');
   const time = seconds => Number.isFinite(seconds) ? `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2,'0')}` : '--:--';
   setPanelText(panel.time, tab === 'video' ? media ? `${time(media.currentTime)} / ${time(media.duration)}` : ''
     : `本份用量：输入 ${state.promptTokens} · 输出 ${state.completionTokens} tokens`);
-  setPanelText(panel.status, activePage ? state.status : tab === 'video' ? '请打开课程学习页，再开始看课。' : '请打开一份作业的题目页，再开始答题。');
+  setPanelText(panel.status, activePage ? state.status : tab === 'video' ? '请打开课程学习页，再开始看课。' : '请打开作业或考试题目页，再开始答题。');
   panel.status.dataset.error = String(activePage && Boolean(state.error));
   setPanelText(panel.start, state.mode === 'paused' ? '继续' : tab === 'answer' ? '开始答题' : '开始');
   panel.start.disabled = !activePage || state.mode === 'running';
